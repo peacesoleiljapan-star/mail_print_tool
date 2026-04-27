@@ -1,0 +1,30 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build artifacts
+build/
+dist/
+package/
+outputs/
+pip/cache/
+
+# IDE files
+.vscode/
+.idea/
+
+# Logs and temp files
+*.log
+~$*.xlsx
+*.tmp
