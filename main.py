@@ -1,24 +1,90 @@
+import atexit
 import csv
 import json
+import os
 import re
 import sys
+import traceback
 from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional
 
+
+STARTUP_LOG_PATH = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "MailPrintTool" / "startup_debug.log"
+
+
+def _append_startup_log(message: str) -> None:
+    try:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        STARTUP_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with STARTUP_LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(f"[{timestamp}] {message}\n")
+    except Exception:
+        pass
+
+
+def _install_startup_exception_logging() -> None:
+    def _log_exception(exc_type, exc_value, exc_traceback) -> None:
+        _append_startup_log("unhandled exception")
+        formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback)).rstrip()
+        if formatted:
+            _append_startup_log(formatted)
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+    sys.excepthook = _log_exception
+
+
+_install_startup_exception_logging()
+_append_startup_log(f"bootstrap: pid={os.getpid()} executable={sys.executable}")
+
+
+def _resolve_path(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path
+
+
+def _prefer_project_venv() -> None:
+    project_root = Path(__file__).resolve().parent
+    venv_python = project_root / ".venv" / "Scripts" / "python.exe"
+    _append_startup_log(f"prefer_venv: project_root={project_root}")
+    if not venv_python.exists():
+        _append_startup_log("prefer_venv: project venv missing")
+        return
+    current_python = _resolve_path(Path(sys.executable))
+    resolved_venv_python = _resolve_path(venv_python)
+    if current_python == resolved_venv_python:
+        _append_startup_log("prefer_venv: already running in project venv")
+        return
+    _append_startup_log(f"prefer_venv: re-exec into {resolved_venv_python}")
+    os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+_prefer_project_venv()
+_append_startup_log("prefer_venv: bootstrap complete")
+
+
 from openpyxl import load_workbook
+import qrcode
 
 from PySide6.QtCore import Qt, QSizeF, QMarginsF, QRectF
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPageLayout, QPageSize
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPageLayout, QPageSize
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
+    QDoubleSpinBox,
     QFileDialog,
+    QFontComboBox,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QMenu,
@@ -93,29 +159,184 @@ class Chou3StoreMarkerOption:
     point_size: float
 
 
+@dataclass(frozen=True)
+class EnvelopeStampColorOption:
+    key: str
+    label: str
+    rgb: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class Chou3SenderGroup:
+    x_mm: float
+    title_y_mm: float
+    body_y_mm: float
+    title_lines: tuple[str, ...]
+    body_lines: tuple[str, ...]
+    title_point_size: float
+    title_line_gap_mm: float
+    body_point_size: float
+    body_line_gap_mm: float
+    title_weight: int = QFont.Bold
+
+
+@dataclass(frozen=True)
+class Chou3SenderListLayoutOptions:
+    font_scale: float
+    offset_x_mm: float
+    offset_y_mm: float
+
+
+@dataclass(frozen=True)
+class Chou3BrandLayoutOptions:
+    logo_font_family: str
+    logo_font_size_pt: float
+    logo_offset_x_mm: float
+    logo_offset_y_mm: float
+    underline_offset_x_mm: float
+    underline_offset_y_mm: float
+    qr_offset_x_mm: float
+    qr_offset_y_mm: float
+    official_hp_offset_x_mm: float
+    official_hp_offset_y_mm: float
+
+
+@dataclass(frozen=True)
+class Chou3PostageStampLayoutOptions:
+    font_size_pt: float
+    offset_x_mm: float
+    offset_y_mm: float
+
+
 CHOU3_REFERENCE_WIDTH_MM = 235.0
 CHOU3_REFERENCE_HEIGHT_MM = 120.0
 CHOU3_STAMP_LEFT_MM = 197.0
 CHOU3_STAMP_TOP_MM = 6.0
 CHOU3_STAMP_SIZE_MM = 26.0
+CHOU3_OFFICIAL_HP_URL = "https://p-base.co.jp/"
+CHOU3_OFFICIAL_HP_QR_LEFT_MM = 18.0
+CHOU3_OFFICIAL_HP_QR_TOP_MM = 87
+CHOU3_OFFICIAL_HP_QR_SIZE_MM = 28.8
+CHOU3_BRAND_BLOCK_OFFSET_Y_MM = -10.0
+CHOU3_BRAND_LOGO_VERTICAL_SCALE = 1.3
+CHOU3_OFFICIAL_HP_LABEL_LEFT_MM = 25.5
+CHOU3_OFFICIAL_HP_LABEL_TOP_MM = 114.5
+CHOU3_OFFICIAL_HP_LABEL_POINT_SIZE = 6.0
+CHOU3_OFFICIAL_HP_OFFSET_Y_MM = CHOU3_BRAND_BLOCK_OFFSET_Y_MM + 3.0
+PBASE_LOGO_DEFAULT_FONT_SIZE_PT = 17.2
+CHOU3_POSTAGE_STAMP_DEFAULT_FONT_SIZE_PT = 11.0
 # Keep the hand-drawn permit frame aligned with the established layout.
 CHOU3_STAMP_VISIBLE_SIZE_MM = CHOU3_STAMP_SIZE_MM * (158.0 / 170.0)
 CHOU3_STAMP_VISIBLE_INSET_MM = (CHOU3_STAMP_SIZE_MM - CHOU3_STAMP_VISIBLE_SIZE_MM) / 2.0
 CHOU3_STAMP_DIVIDER_OFFSET_MM = CHOU3_STAMP_SIZE_MM * (48.5 / 170.0)
 CHOU3_STAMP_TEXT = "料金後納\n郵便"
+CHOU3_SENDER_LIST_SCALE = 1.2
+CHOU3_SENDER_LIST_FONT_SCALE = 1.3
+CHOU3_SENDER_LIST_OFFSET_X_MM = 0.0
+CHOU3_SENDER_LIST_OFFSET_Y_MM = -5.0
+CHOU3_ENVELOPE_STAMP_CLEARANCE_MM = 4.0
+CHOU3_TFACE_BUILDING_LABEL = "P-BASE 豊田 T-FACE店"
+CHOU3_TFACE_ADDRESS = "〒471-0026 愛知県豊田市若宮町1丁目57-1 T-FACE A館7階"
+CHOU3_SHIMIZU_DAY_SERVICE_KEY = "shimizu_day_service"
+CHOU3_SHIMIZU_VISITING_NURSING_KEY = "shimizu_visiting_nursing"
+CHOU3_SHIMIZU_CARE_SUPPORT_KEY = "shimizu_care_support"
+CHOU3_LAB_KEY = "lab"
+PBASE_LOGO_FONT_FAMILY = "DIN Condensed"
+PBASE_LOGO_FONT_FALLBACK_FAMILY = "Bahnschrift SemiCondensed"
+PBASE_LOGO_FONT_RESOURCE_CANDIDATES = (
+    ("assets", "fonts", "DIN Condensed.ttf"),
+    ("assets", "fonts", "DINCondensed.ttf"),
+    ("assets", "fonts", "DINCondensed-Regular.ttf"),
+)
+CHOU3_SENDER_TITLE_POINT_SIZE = 6.5
+CHOU3_SENDER_TITLE_LINE_GAP_MM = 4.0
+CHOU3_SENDER_BODY_POINT_SIZE = 4.15
+CHOU3_SENDER_BODY_LINE_GAP_MM = 2.5
+CHOU3_LEGACY_STORE_KEY_ALIASES = {
+    "shimizu": (
+        CHOU3_SHIMIZU_DAY_SERVICE_KEY,
+        CHOU3_SHIMIZU_VISITING_NURSING_KEY,
+        CHOU3_SHIMIZU_CARE_SUPPORT_KEY,
+    ),
+}
 CHOU3_STORE_MARKER_OPTIONS = [
     Chou3StoreMarkerOption("kotobuki", "P-BASE 寿店", 62.0, (82.0,), 4.9),
-    Chou3StoreMarkerOption("shimizu", "P-BASE 清水店", 62.0, (98.75, 105.25, 111.75), 4.8),
+    Chou3StoreMarkerOption(CHOU3_SHIMIZU_DAY_SERVICE_KEY, "P-BASE 清水店 デイサービス", 62.0, (98.75,), 4.8),
+    Chou3StoreMarkerOption(CHOU3_SHIMIZU_VISITING_NURSING_KEY, "P-BASE 清水店 訪問看護", 62.0, (105.25,), 4.8),
+    Chou3StoreMarkerOption(CHOU3_SHIMIZU_CARE_SUPPORT_KEY, "P-BASE 居宅介護支援", 62.0, (110.6,), 4.6),
     Chou3StoreMarkerOption("takahashi", "P-BASE 高橋店", 121.0, (85.4,), 4.8),
     Chou3StoreMarkerOption("travel", "トラベル with じぇぶと", 121.0, (105.15,), 4.8),
+    Chou3StoreMarkerOption(CHOU3_LAB_KEY, "P-BASE LAB ATHLETE", 121.0, (110.6,), 4.6),
     Chou3StoreMarkerOption("kurashi", "P-BASE くらしデザインプラス", 176.8, (82.0,), 4.7),
     Chou3StoreMarkerOption("yottoiden", "ほっとほーむよっといでん", 177.8, (106.3,), 4.7),
 ]
+ENVELOPE_STAMP_MAX_COUNT = 2
+ENVELOPE_STAMP_DEFAULT_COLOR_KEY = "red"
+ENVELOPE_STAMP_HEIGHT_RATIO = 0.30
+ENVELOPE_STAMP_MIN_HEIGHT_MM = 11.0
+ENVELOPE_STAMP_MAX_HEIGHT_MM = 15.0
+ENVELOPE_STAMP_COLOR_OPTIONS = [
+    EnvelopeStampColorOption("red", "赤", (187, 33, 49)),
+    EnvelopeStampColorOption("black", "黒", (32, 32, 32)),
+    EnvelopeStampColorOption("blue", "青", (30, 78, 168)),
+]
+ENVELOPE_STAMP_COLOR_MAP = {option.key: option for option in ENVELOPE_STAMP_COLOR_OPTIONS}
 
 
 def get_resource_path(*parts: str) -> Path:
     base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return base_path.joinpath(*parts)
+
+
+@lru_cache(maxsize=1)
+def get_pbase_logo_font_family() -> str:
+    available_families = set(QFontDatabase().families())
+    if PBASE_LOGO_FONT_FAMILY in available_families:
+        return PBASE_LOGO_FONT_FAMILY
+
+    for parts in PBASE_LOGO_FONT_RESOURCE_CANDIDATES:
+        font_path = get_resource_path(*parts)
+        if not font_path.exists():
+            continue
+        font_id = QFontDatabase.addApplicationFont(str(font_path))
+        if font_id < 0:
+            continue
+        loaded_families = QFontDatabase.applicationFontFamilies(font_id)
+        if loaded_families:
+            return loaded_families[0]
+
+    return PBASE_LOGO_FONT_FALLBACK_FAMILY
+
+
+def default_chou3_sender_list_layout_options() -> Chou3SenderListLayoutOptions:
+    return Chou3SenderListLayoutOptions(
+        font_scale=CHOU3_SENDER_LIST_FONT_SCALE,
+        offset_x_mm=CHOU3_SENDER_LIST_OFFSET_X_MM,
+        offset_y_mm=CHOU3_SENDER_LIST_OFFSET_Y_MM,
+    )
+
+
+def default_chou3_brand_layout_options() -> Chou3BrandLayoutOptions:
+    return Chou3BrandLayoutOptions(
+        logo_font_family=get_pbase_logo_font_family(),
+        logo_font_size_pt=PBASE_LOGO_DEFAULT_FONT_SIZE_PT,
+        logo_offset_x_mm=4.0,
+        logo_offset_y_mm=CHOU3_BRAND_BLOCK_OFFSET_Y_MM,
+        underline_offset_x_mm=4.0,
+        underline_offset_y_mm=CHOU3_BRAND_BLOCK_OFFSET_Y_MM,
+        qr_offset_x_mm=0.0,
+        qr_offset_y_mm=CHOU3_BRAND_BLOCK_OFFSET_Y_MM,
+        official_hp_offset_x_mm=0.0,
+        official_hp_offset_y_mm=CHOU3_OFFICIAL_HP_OFFSET_Y_MM,
+    )
+
+
+def default_chou3_postage_stamp_layout_options() -> Chou3PostageStampLayoutOptions:
+    return Chou3PostageStampLayoutOptions(
+        font_size_pt=CHOU3_POSTAGE_STAMP_DEFAULT_FONT_SIZE_PT,
+        offset_x_mm=0.0,
+        offset_y_mm=0.0,
+    )
 
 
 def normalize_postal(text: str) -> str:
@@ -159,6 +380,34 @@ def get_text_positions_mm(
     )
 
 
+def get_display_paper_size_mm(
+    preset_name: str,
+    paper_width_mm: float,
+    paper_height_mm: float,
+) -> tuple[float, float]:
+    # Keep the established landscape coordinate system for Chou-3 only.
+    if "長3" in preset_name and paper_height_mm > paper_width_mm:
+        return paper_height_mm, paper_width_mm
+    return paper_width_mm, paper_height_mm
+
+
+def supports_envelope_stamps(preset_name: str) -> bool:
+    return "はがき" not in preset_name
+
+
+def sanitize_envelope_stamp_texts(texts: List[str]) -> List[str]:
+    return [text.strip() for text in texts if (text or "").strip()][:ENVELOPE_STAMP_MAX_COUNT]
+
+
+def normalize_envelope_stamp_color_key(color_key: str) -> str:
+    return color_key if color_key in ENVELOPE_STAMP_COLOR_MAP else ENVELOPE_STAMP_DEFAULT_COLOR_KEY
+
+
+def get_envelope_stamp_color(color_key: str) -> QColor:
+    option = ENVELOPE_STAMP_COLOR_MAP[normalize_envelope_stamp_color_key(color_key)]
+    return QColor(*option.rgb)
+
+
 def get_address_lines(address: str) -> List[str]:
     lines = [line.strip() for line in (address or "").splitlines() if line.strip()]
     return lines or [""]
@@ -189,9 +438,17 @@ def split_address_for_display(address: str) -> List[str]:
     return [first_line, second_line]
 
 
-def build_font(font_family: str, point_size: float, weight: int = QFont.Normal) -> QFont:
+def build_font(
+    font_family: str,
+    point_size: float,
+    weight: int = QFont.Normal,
+    font_px_per_mm: Optional[float] = None,
+) -> QFont:
     font = QFont(font_family)
-    font.setPointSizeF(point_size)
+    if font_px_per_mm is not None and font_px_per_mm > 0:
+        font.setPixelSize(max(1, int(round(point_size * POINT_TO_MM * font_px_per_mm))))
+    else:
+        font.setPointSizeF(point_size)
     font.setWeight(weight)
     return font
 
@@ -208,6 +465,7 @@ def draw_chou3_reference_lines(
     line_gap_mm: float,
     weight: int = QFont.Normal,
     color: Optional[QColor] = None,
+    font_px_per_mm: Optional[float] = None,
 ) -> None:
     if not lines:
         return
@@ -215,7 +473,7 @@ def draw_chou3_reference_lines(
     ink = color or QColor(79, 67, 57, 155)
     painter.save()
     painter.setPen(ink)
-    painter.setFont(build_font("Yu Gothic UI", point_size, weight))
+    painter.setFont(build_font("Yu Gothic UI", point_size, weight, font_px_per_mm))
     for i, line in enumerate(lines):
         painter.drawText(
             origin_x + x_mm * scale,
@@ -229,19 +487,72 @@ def get_chou3_marker_line(text: str, store_key: str, filled_store_keys: set[str]
     return f"{'■' if store_key in filled_store_keys else '□'}{text}"
 
 
-def get_chou3_stamp_image_rect(origin_x: float, origin_y: float, scale: float) -> QRectF:
+@lru_cache(maxsize=4)
+def build_qr_matrix(data: str) -> tuple[tuple[bool, ...], ...]:
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=1,
+        border=1,
+    )
+    qr.add_data(data)
+    qr.make(fit=True)
+    return tuple(tuple(row) for row in qr.get_matrix())
+
+
+def draw_qr_code(
+    painter: QPainter,
+    left: float,
+    top: float,
+    size: float,
+    data: str,
+    dark_color: QColor,
+) -> None:
+    matrix = build_qr_matrix(data)
+    if not matrix:
+        return
+
+    module_count = len(matrix)
+    module_size = size / module_count
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, False)
+    painter.setPen(Qt.NoPen)
+    painter.fillRect(QRectF(left, top, size, size), QColor(255, 255, 255))
+    for row_index, row in enumerate(matrix):
+        module_top = top + (row_index * module_size)
+        for column_index, enabled in enumerate(row):
+            if not enabled:
+                continue
+            module_left = left + (column_index * module_size)
+            painter.fillRect(QRectF(module_left, module_top, module_size, module_size), dark_color)
+    painter.restore()
+
+
+def get_chou3_stamp_image_rect(
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    offset_x_mm: float = 0.0,
+    offset_y_mm: float = 0.0,
+) -> QRectF:
     return QRectF(
-        origin_x + CHOU3_STAMP_LEFT_MM * scale,
-        origin_y + CHOU3_STAMP_TOP_MM * scale,
+        origin_x + (CHOU3_STAMP_LEFT_MM + offset_x_mm) * scale,
+        origin_y + (CHOU3_STAMP_TOP_MM + offset_y_mm) * scale,
         CHOU3_STAMP_SIZE_MM * scale,
         CHOU3_STAMP_SIZE_MM * scale,
     )
 
 
-def get_chou3_stamp_circle_rect(origin_x: float, origin_y: float, scale: float) -> QRectF:
+def get_chou3_stamp_circle_rect(
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    offset_x_mm: float = 0.0,
+    offset_y_mm: float = 0.0,
+) -> QRectF:
     return QRectF(
-        origin_x + (CHOU3_STAMP_LEFT_MM + CHOU3_STAMP_VISIBLE_INSET_MM) * scale,
-        origin_y + (CHOU3_STAMP_TOP_MM + CHOU3_STAMP_VISIBLE_INSET_MM) * scale,
+        origin_x + (CHOU3_STAMP_LEFT_MM + CHOU3_STAMP_VISIBLE_INSET_MM + offset_x_mm) * scale,
+        origin_y + (CHOU3_STAMP_TOP_MM + CHOU3_STAMP_VISIBLE_INSET_MM + offset_y_mm) * scale,
         CHOU3_STAMP_VISIBLE_SIZE_MM * scale,
         CHOU3_STAMP_VISIBLE_SIZE_MM * scale,
     )
@@ -275,9 +586,12 @@ def draw_chou3_postage_stamp(
     origin_y: float,
     scale: float,
     color: QColor,
+    layout_options: Optional[Chou3PostageStampLayoutOptions] = None,
+    font_px_per_mm: Optional[float] = None,
 ) -> None:
-    stamp_image_rect = get_chou3_stamp_image_rect(origin_x, origin_y, scale)
-    stamp_circle_rect = get_chou3_stamp_circle_rect(origin_x, origin_y, scale)
+    options = layout_options or default_chou3_postage_stamp_layout_options()
+    stamp_image_rect = get_chou3_stamp_image_rect(origin_x, origin_y, scale, options.offset_x_mm, options.offset_y_mm)
+    stamp_circle_rect = get_chou3_stamp_circle_rect(origin_x, origin_y, scale, options.offset_x_mm, options.offset_y_mm)
     stamp_left = stamp_circle_rect.left()
     stamp_top = stamp_image_rect.top()
     stamp_size = stamp_circle_rect.width()
@@ -296,7 +610,7 @@ def draw_chou3_postage_stamp(
         divider_y,
     )
 
-    painter.setFont(build_font("Yu Gothic UI", 10.0, QFont.DemiBold))
+    painter.setFont(build_font("Yu Gothic UI", options.font_size_pt, QFont.DemiBold, font_px_per_mm))
     text_rect = QRectF(
         stamp_circle_rect.left() + (1.4 * scale),
         divider_y + (0.8 * scale),
@@ -307,6 +621,274 @@ def draw_chou3_postage_stamp(
     painter.restore()
 
 
+def draw_single_envelope_stamp(
+    painter: QPainter,
+    rect: QRectF,
+    text: str,
+    color: QColor,
+    font_px_per_mm: Optional[float] = None,
+) -> None:
+    value = (text or "").strip()
+    if not value:
+        return
+
+    painter.save()
+    pen = painter.pen()
+    pen.setColor(color)
+    pen.setWidthF(max(1.0, rect.height() * 0.04))
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    corner_radius = rect.height() * 0.18
+    painter.drawRoundedRect(rect, corner_radius, corner_radius)
+
+    text_rect = rect.adjusted(rect.width() * 0.08, rect.height() * 0.12, -rect.width() * 0.08, -rect.height() * 0.12)
+    font_size = 14.0
+    min_font_size = 6.0
+    font = build_font("Yu Gothic UI", font_size, QFont.Bold, font_px_per_mm)
+    metrics = QFontMetricsF(font, painter.device())
+    char_widths = [metrics.horizontalAdvance(char) for char in value]
+    while font_size > min_font_size and sum(char_widths) > text_rect.width():
+        font_size -= 0.5
+        font = build_font("Yu Gothic UI", font_size, QFont.Bold, font_px_per_mm)
+        metrics = QFontMetricsF(font, painter.device())
+        char_widths = [metrics.horizontalAdvance(char) for char in value]
+
+    painter.setFont(font)
+    metrics = QFontMetricsF(font, painter.device())
+    char_widths = [metrics.horizontalAdvance(char) for char in value]
+    text_bbox = metrics.tightBoundingRect(value)
+    baseline_y = text_rect.top() + ((text_rect.height() - text_bbox.height()) / 2.0) - text_bbox.top()
+
+    if len(value) == 1:
+        current_x = text_rect.left() + ((text_rect.width() - char_widths[0]) / 2.0)
+        painter.drawText(current_x, baseline_y, value)
+        painter.restore()
+        return
+
+    total_char_width = sum(char_widths)
+    gap = max(0.0, (text_rect.width() - total_char_width) / (len(value) - 1))
+    current_x = text_rect.left()
+    for index, char in enumerate(value):
+        painter.drawText(current_x, baseline_y, char)
+        current_x += char_widths[index] + gap
+    painter.restore()
+
+
+def draw_envelope_stamps(
+    painter: QPainter,
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    preset_name: str,
+    paper_width_mm: float,
+    paper_height_mm: float,
+    stamp_texts: List[str],
+    color_key: str,
+    font_px_per_mm: Optional[float] = None,
+) -> None:
+    texts = sanitize_envelope_stamp_texts(stamp_texts)
+    if not texts or not supports_envelope_stamps(preset_name):
+        return
+
+    page_width_mm, page_height_mm = get_display_paper_size_mm(preset_name, paper_width_mm, paper_height_mm)
+    stamp_width_mm = max(36.0, min(46.0, page_width_mm * 0.18))
+    stamp_height_mm = max(ENVELOPE_STAMP_MIN_HEIGHT_MM, min(ENVELOPE_STAMP_MAX_HEIGHT_MM, stamp_width_mm * ENVELOPE_STAMP_HEIGHT_RATIO))
+    stamp_gap_mm = max(3.0, stamp_height_mm * 0.24)
+    right_margin_mm = max(7.0, min(11.0, page_width_mm * 0.04))
+    total_height_mm = (stamp_height_mm * len(texts)) + (stamp_gap_mm * (len(texts) - 1))
+    left_mm = page_width_mm - right_margin_mm - stamp_width_mm
+    top_mm = get_envelope_stamp_top_mm(preset_name, page_height_mm, len(texts), total_height_mm)
+    color = get_envelope_stamp_color(color_key)
+
+    for index, text in enumerate(texts):
+        rect = QRectF(
+            origin_x + left_mm * scale,
+            origin_y + (top_mm + ((stamp_height_mm + stamp_gap_mm) * index)) * scale,
+            stamp_width_mm * scale,
+            stamp_height_mm * scale,
+        )
+        draw_single_envelope_stamp(painter, rect, text, color, font_px_per_mm)
+
+
+def draw_chou3_sender_group(
+    painter: QPainter,
+    origin_x: float,
+    origin_y: float,
+    scale: float,
+    group: Chou3SenderGroup,
+    text_color: QColor,
+    title_color: QColor,
+    font_px_per_mm: Optional[float] = None,
+) -> None:
+    draw_chou3_reference_lines(
+        painter,
+        origin_x,
+        origin_y,
+        scale,
+        group.x_mm,
+        group.title_y_mm,
+        list(group.title_lines),
+        group.title_point_size,
+        group.title_line_gap_mm,
+        group.title_weight,
+        title_color,
+        font_px_per_mm,
+    )
+    draw_chou3_reference_lines(
+        painter,
+        origin_x,
+        origin_y,
+        scale,
+        group.x_mm,
+        group.body_y_mm,
+        list(group.body_lines),
+        group.body_point_size,
+        group.body_line_gap_mm,
+        color=text_color,
+        font_px_per_mm=font_px_per_mm,
+    )
+
+
+@lru_cache(maxsize=1)
+def get_chou3_right_sender_title_top_mm() -> float:
+    groups = build_chou3_sender_groups(set())
+    right_x_mm = max(group.x_mm for group in groups)
+    return min(group.title_y_mm for group in groups if group.x_mm == right_x_mm) + CHOU3_SENDER_LIST_OFFSET_Y_MM
+
+
+def get_envelope_stamp_top_mm(
+    preset_name: str,
+    page_height_mm: float,
+    stamp_count: int,
+    total_height_mm: float,
+) -> float:
+    default_top_mm = max(6.0, (page_height_mm - total_height_mm) / 2.0)
+    if "長3" not in preset_name or stamp_count != 2:
+        return default_top_mm
+
+    stack_top_mm = CHOU3_STAMP_TOP_MM + CHOU3_STAMP_SIZE_MM + CHOU3_ENVELOPE_STAMP_CLEARANCE_MM
+    stack_bottom_mm = get_chou3_right_sender_title_top_mm() - CHOU3_ENVELOPE_STAMP_CLEARANCE_MM
+    available_height_mm = max(0.0, stack_bottom_mm - stack_top_mm)
+    if total_height_mm >= available_height_mm:
+        return stack_top_mm
+    return stack_top_mm + ((available_height_mm - total_height_mm) / 2.0)
+
+
+def scale_chou3_sender_group(
+    group: Chou3SenderGroup,
+    scale_factor: float,
+    font_scale_factor: float,
+    anchor_x_mm: float,
+    anchor_y_mm: float,
+) -> Chou3SenderGroup:
+    return Chou3SenderGroup(
+        x_mm=anchor_x_mm + ((group.x_mm - anchor_x_mm) * scale_factor),
+        title_y_mm=anchor_y_mm + ((group.title_y_mm - anchor_y_mm) * scale_factor),
+        body_y_mm=anchor_y_mm + ((group.body_y_mm - anchor_y_mm) * scale_factor),
+        title_lines=group.title_lines,
+        body_lines=group.body_lines,
+        title_point_size=group.title_point_size * scale_factor * font_scale_factor,
+        title_line_gap_mm=group.title_line_gap_mm * scale_factor * font_scale_factor,
+        body_point_size=group.body_point_size * scale_factor * font_scale_factor,
+        body_line_gap_mm=group.body_line_gap_mm * scale_factor * font_scale_factor,
+        title_weight=group.title_weight,
+    )
+
+
+def build_chou3_sender_groups(filled_store_keys: set[str]) -> List[Chou3SenderGroup]:
+    left_x = 54.0
+    center_x = 104.0
+    right_x = 154.0
+    return [
+        Chou3SenderGroup(
+            x_mm=left_x,
+            title_y_mm=73.0,
+            body_y_mm=77.5,
+            title_lines=("P-BASE 寿店",),
+            body_lines=(
+                "〒471-0834 愛知県豊田市寿町 7-7-5",
+                get_chou3_marker_line("デイサービス", "kotobuki", filled_store_keys),
+                "TEL:0565 41 6290  FAX:0565 41 6390",
+            ),
+            title_point_size=CHOU3_SENDER_TITLE_POINT_SIZE,
+            title_line_gap_mm=CHOU3_SENDER_TITLE_LINE_GAP_MM,
+            body_point_size=CHOU3_SENDER_BODY_POINT_SIZE,
+            body_line_gap_mm=CHOU3_SENDER_BODY_LINE_GAP_MM,
+        ),
+        Chou3SenderGroup(
+            x_mm=left_x,
+            title_y_mm=89.5,
+            body_y_mm=94.0,
+            title_lines=("P-BASE 清水店",),
+            body_lines=(
+                "〒471-0843 愛知県豊田市清水町 7-4-1",
+                get_chou3_marker_line("デイサービス", CHOU3_SHIMIZU_DAY_SERVICE_KEY, filled_store_keys),
+                "TEL:080 2617 9589  FAX:0565 41 8302",
+                get_chou3_marker_line("訪問看護", CHOU3_SHIMIZU_VISITING_NURSING_KEY, filled_store_keys),
+                "TEL:0565 41 8301  FAX:0565 41 8302",
+            ),
+            title_point_size=CHOU3_SENDER_TITLE_POINT_SIZE,
+            title_line_gap_mm=CHOU3_SENDER_TITLE_LINE_GAP_MM,
+            body_point_size=CHOU3_SENDER_BODY_POINT_SIZE,
+            body_line_gap_mm=CHOU3_SENDER_BODY_LINE_GAP_MM,
+        ),
+        Chou3SenderGroup(
+            x_mm=center_x,
+            title_y_mm=73.0,
+            body_y_mm=77.5,
+            title_lines=("P-BASE 高橋店",),
+            body_lines=(
+                "〒471-0014 愛知県豊田市東山町 1-5-1",
+                "グリーンシティ イオン高橋店 3F",
+                get_chou3_marker_line("デイサービス、生活支援デイサービス", "takahashi", filled_store_keys),
+                "TEL:0565 41 3340  FAX:0565 41 3341",
+            ),
+            title_point_size=CHOU3_SENDER_TITLE_POINT_SIZE,
+            title_line_gap_mm=CHOU3_SENDER_TITLE_LINE_GAP_MM,
+            body_point_size=CHOU3_SENDER_BODY_POINT_SIZE,
+            body_line_gap_mm=CHOU3_SENDER_BODY_LINE_GAP_MM,
+        ),
+        Chou3SenderGroup(
+            x_mm=center_x,
+            title_y_mm=92.0,
+            body_y_mm=96.2,
+            title_lines=("ほっとほーむよっといでん",),
+            body_lines=(
+                "特定非営利活動法人",
+                "〒471-0062 愛知県豊田市西山町 2-38-1",
+                get_chou3_marker_line("デイサービス", "yottoiden", filled_store_keys),
+                "TEL:0565 41 6801  FAX:0565 41 6802",
+            ),
+            title_point_size=CHOU3_SENDER_TITLE_POINT_SIZE,
+            title_line_gap_mm=CHOU3_SENDER_TITLE_LINE_GAP_MM,
+            body_point_size=CHOU3_SENDER_BODY_POINT_SIZE,
+            body_line_gap_mm=CHOU3_SENDER_BODY_LINE_GAP_MM,
+        ),
+        Chou3SenderGroup(
+            x_mm=right_x,
+            title_y_mm=73.0,
+            body_y_mm=79.2,
+            title_lines=(CHOU3_TFACE_BUILDING_LABEL,),
+            body_lines=(
+                "〒471-0026 愛知県豊田市若宮町1-57-1",
+                "T-FACE A館7階",
+                get_chou3_marker_line("P-BASE LAB ATHLETE", CHOU3_LAB_KEY, filled_store_keys),
+                "TEL:0565 41 7810  FAX:0565 41 8302",
+                get_chou3_marker_line("居宅介護支援", CHOU3_SHIMIZU_CARE_SUPPORT_KEY, filled_store_keys),
+                "TEL:0565 41 8303  FAX:0565 41 8302",
+                get_chou3_marker_line("くらしデザインプラス", "kurashi", filled_store_keys),
+                "TEL:0565 41 8304  FAX:0565 41 8305",
+                get_chou3_marker_line("トラベル with じぇぶと", "travel", filled_store_keys),
+                "TEL:0565 41 6290  FAX:050 3588 7680",
+            ),
+            title_point_size=CHOU3_SENDER_TITLE_POINT_SIZE,
+            title_line_gap_mm=CHOU3_SENDER_TITLE_LINE_GAP_MM,
+            body_point_size=CHOU3_SENDER_BODY_POINT_SIZE,
+            body_line_gap_mm=CHOU3_SENDER_BODY_LINE_GAP_MM,
+        ),
+    ]
+
+
 def draw_chou3_sender_text_overlay(
     painter: QPainter,
     origin_x: float,
@@ -315,242 +897,103 @@ def draw_chou3_sender_text_overlay(
     filled_store_keys: set[str],
     text_color: QColor,
     title_color: QColor,
+    sender_layout: Optional[Chou3SenderListLayoutOptions] = None,
+    brand_layout: Optional[Chou3BrandLayoutOptions] = None,
+    font_px_per_mm: Optional[float] = None,
 ) -> None:
+    sender_options = sender_layout or default_chou3_sender_list_layout_options()
+    brand_options = brand_layout or default_chou3_brand_layout_options()
     painter.save()
-    logo_font = build_font("Bahnschrift SemiCondensed", 17.2, QFont.DemiBold)
+    logo_text = "P - B A S E"
+    logo_left_mm = 8.8 + brand_options.logo_offset_x_mm
+    logo_baseline_y_mm = 80.8 + brand_options.logo_offset_y_mm
+    underline_left_mm = 8.8 + brand_options.underline_offset_x_mm
+    underline_y_mm = 84.2 + brand_options.underline_offset_y_mm
+    logo_font = build_font(
+        brand_options.logo_font_family,
+        brand_options.logo_font_size_pt,
+        QFont.DemiBold,
+        font_px_per_mm,
+    )
     logo_font.setLetterSpacing(QFont.AbsoluteSpacing, 1.7)
-    painter.setPen(QColor(34, 29, 24, max(175, text_color.alpha())))
+    logo_pen = painter.pen()
+    logo_pen.setColor(QColor(34, 29, 24, max(175, text_color.alpha())))
+    painter.setPen(logo_pen)
     painter.setFont(logo_font)
-    painter.drawText(origin_x + 12.8 * scale, origin_y + 80.8 * scale, "P - B A S E")
+
+    logo_x = origin_x + logo_left_mm * scale
+    logo_y = origin_y + logo_baseline_y_mm * scale
+    painter.save()
+    painter.translate(logo_x, logo_y)
+    painter.scale(1.0, CHOU3_BRAND_LOGO_VERTICAL_SCALE)
+    painter.drawText(0.0, 0.0, logo_text)
+    painter.restore()
+
+    underline_pen = painter.pen()
+    underline_pen.setWidthF(max(2.0, underline_pen.widthF() * 2.0))
+    painter.setPen(underline_pen)
+    logo_width_px = QFontMetricsF(logo_font, painter.device()).horizontalAdvance(logo_text)
+    underline_x = origin_x + underline_left_mm * scale
     painter.drawLine(
-        origin_x + 14.0 * scale,
-        origin_y + 84.2 * scale,
-        origin_x + 44.8 * scale,
-        origin_y + 84.2 * scale,
+        underline_x,
+        origin_y + underline_y_mm * scale,
+        underline_x + logo_width_px,
+        origin_y + underline_y_mm * scale,
     )
     painter.restore()
 
-    painter.save()
-    painter.setPen(QColor(79, 67, 57, max(95, text_color.alpha() // 2)))
-    qr_left = origin_x + 18.0 * scale
-    qr_top = origin_y + 92.5 * scale
-    qr_size = 18.0 * scale
-    painter.drawRect(qr_left, qr_top, qr_size, qr_size)
-    painter.drawLine(qr_left, qr_top, qr_left + qr_size, qr_top + qr_size)
-    painter.drawLine(qr_left + qr_size, qr_top, qr_left, qr_top + qr_size)
-    painter.restore()
+    qr_size_px = CHOU3_OFFICIAL_HP_QR_SIZE_MM * scale
+    qr_left = logo_x + ((logo_width_px - qr_size_px) / 2.0) + (brand_options.qr_offset_x_mm * scale)
+
+    draw_qr_code(
+        painter,
+        qr_left,
+        origin_y + (CHOU3_OFFICIAL_HP_QR_TOP_MM + brand_options.qr_offset_y_mm) * scale,
+        qr_size_px,
+        CHOU3_OFFICIAL_HP_URL,
+        QColor(34, 29, 24),
+    )
 
     draw_chou3_reference_lines(
         painter,
         origin_x,
         origin_y,
         scale,
-        21.5,
-        114.5,
+        CHOU3_OFFICIAL_HP_LABEL_LEFT_MM + brand_options.official_hp_offset_x_mm,
+        CHOU3_OFFICIAL_HP_LABEL_TOP_MM + brand_options.official_hp_offset_y_mm,
         ["公式HP"],
-        5.0,
+        CHOU3_OFFICIAL_HP_LABEL_POINT_SIZE,
         3.8,
         QFont.DemiBold,
         text_color,
+        font_px_per_mm,
     )
 
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        62.0,
-        73.5,
-        ["P-BASE 寿店"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        62.0,
-        78.5,
-        [
-            "〒471-0834 愛知県豊田市寿町 7-7-5",
-            get_chou3_marker_line("デイサービス", "kotobuki", filled_store_keys),
-            "TEL:0565 41 6290   FAX:0565 41 6390",
-        ],
-        4.9,
-        3.5,
-        color=text_color,
-    )
+    groups = build_chou3_sender_groups(filled_store_keys)
+    if not groups:
+        return
 
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        62.0,
-        90.5,
-        ["P-BASE 清水店"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        62.0,
-        95.5,
-        [
-            "〒471-0843 愛知県豊田市清水町 7-4-1",
-            get_chou3_marker_line("デイサービス", "shimizu", filled_store_keys),
-            "TEL:080 2617 9589   FAX:0565 41 8302",
-            get_chou3_marker_line("訪問看護", "shimizu", filled_store_keys),
-            "TEL:0565 41 8301   FAX:0565 41 8302",
-            get_chou3_marker_line("居宅介護支援", "shimizu", filled_store_keys),
-            "TEL:0565 41 8303   FAX:0565 41 8302",
-        ],
-        4.8,
-        3.25,
-        color=text_color,
-    )
-
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        121.0,
-        73.5,
-        ["P-BASE 高橋店"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        121.0,
-        78.5,
-        [
-            "〒471-0014 愛知県豊田市東山町 1-5-1",
-            "グリーンシティ イオン高橋店 3F",
-            get_chou3_marker_line("デイサービス、生活支援デイサービス", "takahashi", filled_store_keys),
-            "TEL:0565 41 3340   FAX:0565 41 3341",
-        ],
-        4.8,
-        3.45,
-        color=text_color,
-    )
-
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        121.0,
-        96.8,
-        ["トラベル with じぇぶと"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        121.0,
-        101.7,
-        [
-            "〒471-0834 愛知県豊田市寿町 7-7-5",
-            get_chou3_marker_line("要介護者向け旅行会社", "travel", filled_store_keys),
-            "TEL:0565 41 6290   FAX:050 3588 7680",
-        ],
-        4.8,
-        3.45,
-        color=text_color,
-    )
-
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        176.8,
-        73.6,
-        ["P-BASE くらしデザインプラス"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        176.8,
-        78.5,
-        [
-            "〒473-0912 愛知県豊田市広田町広田 5-12",
-            get_chou3_marker_line("住宅リフォーム・福祉用具貸与", "kurashi", filled_store_keys),
-            "TEL:0565 41 8304   FAX:0565 41 8305",
-        ],
-        4.7,
-        3.5,
-        color=text_color,
-    )
-
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        177.8,
-        91.8,
-        ["特定非営利活動法人"],
-        6.0,
-        3.5,
-        QFont.DemiBold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        177.8,
-        97.0,
-        ["ほっとほーむよっといでん"],
-        7.0,
-        4.0,
-        QFont.Bold,
-        title_color,
-    )
-    draw_chou3_reference_lines(
-        painter,
-        origin_x,
-        origin_y,
-        scale,
-        177.8,
-        102.8,
-        [
-            "〒471-0062 愛知県豊田市西山町 2-38-1",
-            get_chou3_marker_line("デイサービス", "yottoiden", filled_store_keys),
-            "TEL:0565 41 6801   FAX:0565 41 6802",
-        ],
-        4.7,
-        3.5,
-        color=text_color,
-    )
+    anchor_x_mm = min(group.x_mm for group in groups)
+    anchor_y_mm = min(group.title_y_mm for group in groups)
+    sender_origin_x = origin_x + (sender_options.offset_x_mm * scale)
+    sender_origin_y = origin_y + (sender_options.offset_y_mm * scale)
+    for group in groups:
+        draw_chou3_sender_group(
+            painter,
+            sender_origin_x,
+            sender_origin_y,
+            scale,
+            scale_chou3_sender_group(
+                group,
+                CHOU3_SENDER_LIST_SCALE,
+                sender_options.font_scale,
+                anchor_x_mm,
+                anchor_y_mm,
+            ),
+            text_color,
+            title_color,
+            font_px_per_mm,
+        )
 
 
 def get_address_font_point_size(font_size: int) -> float:
@@ -562,11 +1005,12 @@ def get_text_line_gap_mm(
     font_size: float,
     px_per_mm_y: float,
     paint_device,
+    font_px_per_mm: Optional[float] = None,
 ) -> float:
     if px_per_mm_y <= 0:
         return font_size * POINT_TO_MM * 1.6
 
-    font = build_font(font_family, font_size)
+    font = build_font(font_family, font_size, font_px_per_mm=font_px_per_mm)
     line_spacing_px = QFontMetricsF(font, paint_device).lineSpacing()
     # Add a small buffer so adjacent lines remain visually separated.
     return (line_spacing_px / px_per_mm_y) + 0.6
@@ -577,11 +1021,12 @@ def get_text_baseline_offset_mm(
     font_size: float,
     px_per_mm_y: float,
     paint_device,
+    font_px_per_mm: Optional[float] = None,
 ) -> float:
     if px_per_mm_y <= 0:
         return font_size * POINT_TO_MM
 
-    font = build_font(font_family, font_size)
+    font = build_font(font_family, font_size, font_px_per_mm=font_px_per_mm)
     return QFontMetricsF(font, paint_device).ascent() / px_per_mm_y
 
 
@@ -604,6 +1049,7 @@ def get_name_baseline_y_mm(
     font_size: float,
     px_per_mm_y: float,
     paint_device,
+    font_px_per_mm: Optional[float] = None,
 ) -> float:
     minimum_name_baseline = (
         address_start_y_mm
@@ -615,6 +1061,7 @@ def get_name_baseline_y_mm(
         font_size,
         px_per_mm_y,
         paint_device,
+        font_px_per_mm,
     )
     return max(minimum_name_baseline, preferred_name_baseline)
 
@@ -629,12 +1076,13 @@ def build_address_layout(
     px_per_mm_x: float,
     px_per_mm_y: float,
     paint_device,
+    font_px_per_mm: Optional[float] = None,
 ) -> AddressLayout:
     del preset_name, paper_width_mm, x_address_mm, px_per_mm_x
     font_size = get_address_font_point_size(base_font_size)
     line_gap_mm = max(
         0.0,
-        get_text_line_gap_mm(font_family, font_size, px_per_mm_y, paint_device)
+        get_text_line_gap_mm(font_family, font_size, px_per_mm_y, paint_device, font_px_per_mm)
         - (ADDRESS_LINE_GAP_REDUCTION_PT * POINT_TO_MM),
     )
     return AddressLayout(
@@ -642,6 +1090,8 @@ def build_address_layout(
         font_size=font_size,
         line_gap_mm=line_gap_mm,
     )
+
+
 
 
 def build_app_stylesheet() -> str:
@@ -939,10 +1389,11 @@ class DropTableWidget(QTableWidget):
 
 
 class PreviewWidget(QWidget):
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, allow_zoom_dialog: bool = True) -> None:
         super().__init__(parent)
         self.setMinimumSize(360, 240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setToolTip("ダブルクリックで拡大プレビューを開きます。")
         self.recipient: Optional[Recipient] = None
         self.paper_width = 120.0
         self.paper_height = 235.0
@@ -961,6 +1412,90 @@ class PreviewWidget(QWidget):
         self.show_postage_stamp = True
         self.show_sender_list = True
         self.filled_sender_stores: set[str] = set()
+        self.envelope_stamp_texts: List[str] = []
+        self.envelope_stamp_color_key = ENVELOPE_STAMP_DEFAULT_COLOR_KEY
+        self.sender_list_layout = default_chou3_sender_list_layout_options()
+        self.brand_layout = default_chou3_brand_layout_options()
+        self.postage_stamp_layout = default_chou3_postage_stamp_layout_options()
+        self.allow_zoom_dialog = allow_zoom_dialog
+        self._zoom_dialog: Optional[QDialog] = None
+        self._zoom_preview: Optional[PreviewWidget] = None
+
+    def _state_snapshot(self) -> Dict[str, object]:
+        return {
+            "recipient": self.recipient,
+            "paper_width": self.paper_width,
+            "paper_height": self.paper_height,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+            "postal_offset_x": self.postal_offset_x,
+            "postal_offset_y": self.postal_offset_y,
+            "address_offset_x": self.address_offset_x,
+            "address_offset_y": self.address_offset_y,
+            "name_offset_x": self.name_offset_x,
+            "name_offset_y": self.name_offset_y,
+            "font_postal": self.font_postal,
+            "font_address": self.font_address,
+            "font_name": self.font_name,
+            "preset_name": self.preset_name,
+            "show_postage_stamp": self.show_postage_stamp,
+            "show_sender_list": self.show_sender_list,
+            "filled_sender_stores": sorted(self.filled_sender_stores),
+            "envelope_stamp_texts": list(self.envelope_stamp_texts),
+            "envelope_stamp_color_key": self.envelope_stamp_color_key,
+            "sender_list_layout": self.sender_list_layout,
+            "brand_layout": self.brand_layout,
+            "postage_stamp_layout": self.postage_stamp_layout,
+        }
+
+    def _sync_zoom_preview(self) -> None:
+        if self._zoom_preview is None:
+            return
+        self._zoom_preview.set_state(**self._state_snapshot())
+
+    def _clear_zoom_dialog(self) -> None:
+        self._zoom_dialog = None
+        self._zoom_preview = None
+
+    def _open_zoom_dialog(self) -> None:
+        if self._zoom_dialog is not None:
+            self._zoom_dialog.raise_()
+            self._zoom_dialog.activateWindow()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("拡大プレビュー")
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.setContentsMargins(10, 10, 10, 10)
+        dialog_layout.setSpacing(8)
+
+        zoom_preview = PreviewWidget(dialog, allow_zoom_dialog=False)
+        zoom_preview.setMinimumSize(720, 420)
+        dialog_layout.addWidget(zoom_preview, 1)
+
+        hint = QLabel("Esc または右上の閉じるで閉じられます。")
+        hint.setObjectName("softHint")
+        dialog_layout.addWidget(hint)
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            dialog.resize(max(820, int(available.width() * 0.78)), max(520, int(available.height() * 0.82)))
+        else:
+            dialog.resize(980, 620)
+
+        self._zoom_dialog = dialog
+        self._zoom_preview = zoom_preview
+        self._sync_zoom_preview()
+        dialog.finished.connect(self._clear_zoom_dialog)
+        dialog.show()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
+        if self.allow_zoom_dialog and event.button() == Qt.LeftButton:
+            self._open_zoom_dialog()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _draw_reference_lines(
         self,
@@ -1010,16 +1545,24 @@ class PreviewWidget(QWidget):
                 self.filled_sender_stores,
                 text_color,
                 title_color,
+                self.sender_list_layout,
+                self.brand_layout,
+                scale,
             )
 
         if self.show_postage_stamp:
-            draw_chou3_postage_stamp(painter, origin_x, origin_y, scale, stamp_color)
+            draw_chou3_postage_stamp(
+                painter,
+                origin_x,
+                origin_y,
+                scale,
+                stamp_color,
+                self.postage_stamp_layout,
+                scale,
+            )
 
     def _display_paper_size_mm(self) -> tuple[float, float]:
-        # Keep the established landscape preview for Chou-3 only.
-        if "長3" in self.preset_name and self.paper_height > self.paper_width:
-            return self.paper_height, self.paper_width
-        return self.paper_width, self.paper_height
+        return get_display_paper_size_mm(self.preset_name, self.paper_width, self.paper_height)
 
     def set_state(
         self,
@@ -1041,6 +1584,11 @@ class PreviewWidget(QWidget):
         show_postage_stamp: bool,
         show_sender_list: bool,
         filled_sender_stores: List[str],
+        envelope_stamp_texts: List[str],
+        envelope_stamp_color_key: str,
+        sender_list_layout: Chou3SenderListLayoutOptions,
+        brand_layout: Chou3BrandLayoutOptions,
+        postage_stamp_layout: Chou3PostageStampLayoutOptions,
     ) -> None:
         self.recipient = recipient
         self.paper_width = paper_width
@@ -1060,6 +1608,12 @@ class PreviewWidget(QWidget):
         self.show_postage_stamp = show_postage_stamp
         self.show_sender_list = show_sender_list
         self.filled_sender_stores = set(filled_sender_stores)
+        self.envelope_stamp_texts = sanitize_envelope_stamp_texts(envelope_stamp_texts)
+        self.envelope_stamp_color_key = normalize_envelope_stamp_color_key(envelope_stamp_color_key)
+        self.sender_list_layout = sender_list_layout
+        self.brand_layout = brand_layout
+        self.postage_stamp_layout = postage_stamp_layout
+        self._sync_zoom_preview()
         self.update()
 
     def _guide_margin_mm(self) -> float:
@@ -1154,6 +1708,19 @@ class PreviewWidget(QWidget):
             # Show the stock envelope printing as a faint reference for alignment.
             self._draw_chou3_reference_overlay(painter, origin_x, origin_y, scale)
 
+        draw_envelope_stamps(
+            painter,
+            origin_x,
+            origin_y,
+            scale,
+            self.preset_name,
+            self.paper_width,
+            self.paper_height,
+            self.envelope_stamp_texts,
+            self.envelope_stamp_color_key,
+            scale,
+        )
+
         if not self.recipient:
             painter.drawText(self.rect(), Qt.AlignCenter, "宛先を追加するとここにプレビューが表示されます")
             return
@@ -1170,7 +1737,7 @@ class PreviewWidget(QWidget):
         x_name, y_name = name_pos
 
         painter.setPen(QColor("#303446"))
-        painter.setFont(QFont("Yu Gothic UI", self.font_postal))
+        painter.setFont(build_font("Yu Gothic UI", self.font_postal, font_px_per_mm=scale))
         painter.drawText(mm_to_px_x(x_postal), mm_to_px_y(y_postal), self.recipient.postal_code)
 
         address_layout = build_address_layout(
@@ -1183,10 +1750,11 @@ class PreviewWidget(QWidget):
             scale,
             scale,
             self,
+            scale,
         )
-        name_line_gap_mm = get_text_line_gap_mm("Yu Gothic UI", float(self.font_name), scale, self)
+        name_line_gap_mm = get_text_line_gap_mm("Yu Gothic UI", float(self.font_name), scale, self, scale)
         name_gap_mm = max(address_layout.line_gap_mm, name_line_gap_mm)
-        painter.setFont(build_font("Yu Gothic UI", address_layout.font_size))
+        painter.setFont(build_font("Yu Gothic UI", address_layout.font_size, font_px_per_mm=scale))
         for i, line in enumerate(address_layout.lines):
             painter.drawText(
                 mm_to_px_x(x_address),
@@ -1204,8 +1772,9 @@ class PreviewWidget(QWidget):
             float(self.font_name),
             scale,
             self,
+            scale,
         )
-        painter.setFont(build_font("Yu Gothic UI", self.font_name, QFont.Bold))
+        painter.setFont(build_font("Yu Gothic UI", self.font_name, QFont.Bold, scale))
         painter.drawText(
             mm_to_px_x(x_name),
             mm_to_px_y(name_baseline_y_mm),
@@ -1354,14 +1923,14 @@ class MainWindow(QMainWindow):
         self.paper_h_spin.valueChanged.connect(self.update_preview)
 
     def _build_position_section(self, layout: QVBoxLayout) -> None:
-        box = QGroupBox("3. 印刷位置の微調整")
+        box = QGroupBox("3. 印刷レイアウト設定")
         outer = QVBoxLayout(box)
         outer.setContentsMargins(4, 8, 4, 2)
         outer.setSpacing(8)
         tabs = QTabWidget()
 
-        global_tab = QWidget()
-        grid = QGridLayout(global_tab)
+        address_tab = QWidget()
+        grid = QGridLayout(address_tab)
         grid.setContentsMargins(4, 4, 4, 4)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(8)
@@ -1393,20 +1962,12 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.font_address_spin, 1, 3)
         grid.addWidget(QLabel("氏名 文字サイズ"), 2, 0)
         grid.addWidget(self.font_name_spin, 2, 1)
-
-        tabs.addTab(global_tab, "全体")
-
-        individual_tab = QWidget()
-        individual_grid = QGridLayout(individual_tab)
-        individual_grid.setContentsMargins(4, 4, 4, 4)
-        individual_grid.setHorizontalSpacing(8)
-        individual_grid.setVerticalSpacing(8)
         individual_hint = QLabel("各項目の位置は、全体位置に加算して調整されます。")
         individual_hint.setWordWrap(True)
-        individual_grid.addWidget(individual_hint, 0, 0, 1, 3)
-        individual_grid.addWidget(QLabel("項目"), 1, 0)
-        individual_grid.addWidget(QLabel("X"), 1, 1)
-        individual_grid.addWidget(QLabel("Y"), 1, 2)
+        grid.addWidget(individual_hint, 3, 0, 1, 4)
+        grid.addWidget(QLabel("項目"), 4, 0)
+        grid.addWidget(QLabel("X"), 4, 1)
+        grid.addWidget(QLabel("Y"), 4, 2)
 
         self.postal_x_spin = QSpinBox()
         self.postal_x_spin.setRange(-50, 50)
@@ -1427,17 +1988,46 @@ class MainWindow(QMainWindow):
         self.name_y_spin.setRange(-50, 50)
         self.name_y_spin.setSuffix(" mm")
 
-        individual_grid.addWidget(QLabel("郵便番号"), 2, 0)
-        individual_grid.addWidget(self.postal_x_spin, 2, 1)
-        individual_grid.addWidget(self.postal_y_spin, 2, 2)
-        individual_grid.addWidget(QLabel("住所"), 3, 0)
-        individual_grid.addWidget(self.address_x_spin, 3, 1)
-        individual_grid.addWidget(self.address_y_spin, 3, 2)
-        individual_grid.addWidget(QLabel("氏名"), 4, 0)
-        individual_grid.addWidget(self.name_x_spin, 4, 1)
-        individual_grid.addWidget(self.name_y_spin, 4, 2)
+        grid.addWidget(QLabel("郵便番号"), 5, 0)
+        grid.addWidget(self.postal_x_spin, 5, 1)
+        grid.addWidget(self.postal_y_spin, 5, 2)
+        grid.addWidget(QLabel("住所"), 6, 0)
+        grid.addWidget(self.address_x_spin, 6, 1)
+        grid.addWidget(self.address_y_spin, 6, 2)
+        grid.addWidget(QLabel("氏名"), 7, 0)
+        grid.addWidget(self.name_x_spin, 7, 1)
+        grid.addWidget(self.name_y_spin, 7, 2)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
 
-        tabs.addTab(individual_tab, "個別")
+        tabs.addTab(address_tab, "宛名レイアウト")
+
+        store_tab = QWidget()
+        store_tab_layout = QVBoxLayout(store_tab)
+        store_tab_layout.setContentsMargins(4, 4, 4, 4)
+        store_tab_layout.setSpacing(8)
+        store_tab_layout.addWidget(self.reference_print_box)
+        store_tab_layout.addStretch(1)
+
+        stamp_tab = QWidget()
+        stamp_tab_layout = QVBoxLayout(stamp_tab)
+        stamp_tab_layout.setContentsMargins(4, 4, 4, 4)
+        stamp_tab_layout.setSpacing(8)
+        stamp_tab_layout.addWidget(self.postage_stamp_options_box)
+        stamp_tab_layout.addWidget(self.envelope_stamp_box)
+        stamp_tab_layout.addStretch(1)
+
+        fixed_layout_tab = QWidget()
+        fixed_layout_tab_layout = QVBoxLayout(fixed_layout_tab)
+        fixed_layout_tab_layout.setContentsMargins(4, 4, 4, 4)
+        fixed_layout_tab_layout.setSpacing(8)
+        fixed_layout_tab_layout.addWidget(self.fixed_layout_options_box)
+        fixed_layout_tab_layout.addStretch(1)
+
+        tabs.addTab(store_tab, "店舗")
+        tabs.addTab(stamp_tab, "スタンプ")
+        tabs.addTab(fixed_layout_tab, "固定印字レイアウト")
+        tabs.setCurrentWidget(store_tab)
         outer.addWidget(tabs)
         layout.addWidget(box)
 
@@ -1458,7 +2048,7 @@ class MainWindow(QMainWindow):
 
     def _build_table_section(self, layout: QVBoxLayout) -> None:
         box = QGroupBox("2. 宛先一覧")
-        box.setMinimumHeight(333)
+        box.setMinimumHeight(562)
         inner = QVBoxLayout(box)
         inner.setContentsMargins(4, 8, 4, 2)
         inner.setSpacing(8)
@@ -1472,17 +2062,19 @@ class MainWindow(QMainWindow):
         self.btn_load_csv = QPushButton("CSV読込")
         self.btn_load_excel = QPushButton("Excel読込")
         self.btn_save_sample_csv = QPushButton("CSV見本を保存")
+        self.btn_delete_checked = QPushButton("チェック行を削除")
         self.btn_load_csv.setObjectName("accentButton")
         self.btn_load_excel.setObjectName("accentButton")
         import_row.addWidget(self.btn_load_csv)
         import_row.addWidget(self.btn_load_excel)
         import_row.addWidget(self.btn_save_sample_csv)
+        import_row.addWidget(self.btn_delete_checked)
         inner.addWidget(import_bar)
 
         self.table = DropTableWidget(self.import_dropped_text)
         self.table.setRowCount(0)
-        self.table.setColumnCount(3)
-        self.table.setHorizontalHeaderLabels(["郵便番号", "住所", "氏名"])
+        self.table.setColumnCount(4)
+        self.table.setHorizontalHeaderLabels(["削除", "郵便番号", "住所", "氏名"])
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
@@ -1495,6 +2087,7 @@ class MainWindow(QMainWindow):
         self.btn_load_csv.clicked.connect(self.load_csv)
         self.btn_load_excel.clicked.connect(self.load_excel)
         self.btn_save_sample_csv.clicked.connect(self.save_sample_csv)
+        self.btn_delete_checked.clicked.connect(self.delete_checked_recipients)
 
         layout.addWidget(box, 2)
 
@@ -1507,35 +2100,159 @@ class MainWindow(QMainWindow):
         self.chk_manual_feed = QCheckBox("印刷前に手差し確認を表示")
         self.chk_manual_feed.setChecked(True)
 
-        self.reference_print_box = QGroupBox("長3の固定印字")
+        self.reference_print_box = QWidget()
         reference_grid = QGridLayout(self.reference_print_box)
-        reference_grid.setContentsMargins(6, 8, 6, 6)
+        reference_grid.setContentsMargins(0, 0, 0, 0)
         reference_grid.setHorizontalSpacing(8)
         reference_grid.setVerticalSpacing(6)
 
-        self.postage_stamp_combo = QComboBox()
-        self.postage_stamp_combo.addItem("押す", True)
-        self.postage_stamp_combo.addItem("押さない", False)
-        self.sender_list_combo = QComboBox()
-        self.sender_list_combo.addItem("印刷する", True)
-        self.sender_list_combo.addItem("印刷しない", False)
+        self.envelope_stamp_box = QGroupBox("封筒スタンプ")
+        envelope_grid = QGridLayout(self.envelope_stamp_box)
+        envelope_grid.setContentsMargins(6, 8, 6, 6)
+        envelope_grid.setHorizontalSpacing(8)
+        envelope_grid.setVerticalSpacing(6)
 
-        reference_grid.addWidget(QLabel("料金後納スタンプ"), 0, 0)
-        reference_grid.addWidget(self.postage_stamp_combo, 0, 1)
-        reference_grid.addWidget(QLabel("差出人一覧"), 1, 0)
-        reference_grid.addWidget(self.sender_list_combo, 1, 1)
+        self.envelope_stamp_text1_edit = QLineEdit()
+        self.envelope_stamp_text1_edit.setPlaceholderText("例: 重要書類在中")
+        self.envelope_stamp_text2_edit = QLineEdit()
+        self.envelope_stamp_text2_edit.setPlaceholderText("例: 折曲厳禁")
+        self.envelope_stamp_color_combo = QComboBox()
+        for option in ENVELOPE_STAMP_COLOR_OPTIONS:
+            self.envelope_stamp_color_combo.addItem(option.label, option.key)
+
+        envelope_grid.addWidget(QLabel("スタンプ1"), 0, 0)
+        envelope_grid.addWidget(self.envelope_stamp_text1_edit, 0, 1)
+        envelope_grid.addWidget(QLabel("スタンプ2"), 0, 2)
+        envelope_grid.addWidget(self.envelope_stamp_text2_edit, 0, 3)
+        envelope_grid.addWidget(QLabel("色"), 0, 4)
+        envelope_grid.addWidget(self.envelope_stamp_color_combo, 0, 5)
+        envelope_grid.setColumnStretch(1, 1)
+        envelope_grid.setColumnStretch(3, 1)
+
+        envelope_hint = QLabel("右中央に配置します。2つ目も入力すると上下2段で印刷します。")
+        envelope_hint.setObjectName("softHint")
+        envelope_hint.setWordWrap(True)
+        envelope_grid.addWidget(envelope_hint, 1, 0, 1, 6)
+
+        self.postage_stamp_combo = QComboBox()
+        self.postage_stamp_combo.addItem("あり", True)
+        self.postage_stamp_combo.addItem("なし", False)
+        self.sender_list_combo = QComboBox()
+        self.sender_list_combo.addItem("あり", True)
+        self.sender_list_combo.addItem("なし", False)
+
+        self.postage_stamp_options_box = QGroupBox("料金後納")
+        postage_options_grid = QGridLayout(self.postage_stamp_options_box)
+        postage_options_grid.setContentsMargins(6, 8, 6, 6)
+        postage_options_grid.setHorizontalSpacing(8)
+        postage_options_grid.setVerticalSpacing(6)
+        postage_options_grid.addWidget(QLabel("表示"), 0, 0)
+        postage_options_grid.addWidget(self.postage_stamp_combo, 0, 1)
+        postage_options_grid.setColumnStretch(1, 1)
+
+        self.fixed_layout_options_box = QGroupBox("固定印字レイアウト")
+        fixed_layout_grid = QGridLayout(self.fixed_layout_options_box)
+        fixed_layout_grid.setContentsMargins(6, 8, 6, 6)
+        fixed_layout_grid.setHorizontalSpacing(8)
+        fixed_layout_grid.setVerticalSpacing(6)
+
+        self.sender_list_font_scale_spin = QSpinBox()
+        self.sender_list_font_scale_spin.setRange(50, 200)
+        self.sender_list_font_scale_spin.setSuffix(" %")
+
+        self.pbase_font_combo = QFontComboBox()
+        self.pbase_font_combo.setCurrentFont(QFont(get_pbase_logo_font_family()))
+        self.pbase_font_size_spin = QDoubleSpinBox()
+        self.pbase_font_size_spin.setRange(6.0, 48.0)
+        self.pbase_font_size_spin.setDecimals(1)
+        self.pbase_font_size_spin.setSingleStep(0.5)
+        self.pbase_font_size_spin.setSuffix(" pt")
+        self.pbase_offset_x_spin = QSpinBox()
+        self.pbase_offset_x_spin.setRange(-50, 50)
+        self.pbase_offset_x_spin.setSuffix(" mm")
+        self.pbase_offset_y_spin = QSpinBox()
+        self.pbase_offset_y_spin.setRange(-50, 50)
+        self.pbase_offset_y_spin.setSuffix(" mm")
+
+        self.qr_offset_x_spin = QSpinBox()
+        self.qr_offset_x_spin.setRange(-50, 50)
+        self.qr_offset_x_spin.setSuffix(" mm")
+        self.qr_offset_y_spin = QSpinBox()
+        self.qr_offset_y_spin.setRange(-50, 50)
+        self.qr_offset_y_spin.setSuffix(" mm")
+
+        self.official_hp_offset_x_spin = QSpinBox()
+        self.official_hp_offset_x_spin.setRange(-50, 50)
+        self.official_hp_offset_x_spin.setSuffix(" mm")
+        self.official_hp_offset_y_spin = QSpinBox()
+        self.official_hp_offset_y_spin.setRange(-50, 50)
+        self.official_hp_offset_y_spin.setSuffix(" mm")
+
+        self.bar_offset_x_spin = QSpinBox()
+        self.bar_offset_x_spin.setRange(-50, 50)
+        self.bar_offset_x_spin.setSuffix(" mm")
+        self.bar_offset_y_spin = QSpinBox()
+        self.bar_offset_y_spin.setRange(-50, 50)
+        self.bar_offset_y_spin.setSuffix(" mm")
+
+        self.postage_font_size_spin = QDoubleSpinBox()
+        self.postage_font_size_spin.setRange(6.0, 24.0)
+        self.postage_font_size_spin.setDecimals(1)
+        self.postage_font_size_spin.setSingleStep(0.5)
+        self.postage_font_size_spin.setSuffix(" pt")
+        self.postage_offset_x_spin = QSpinBox()
+        self.postage_offset_x_spin.setRange(-50, 50)
+        self.postage_offset_x_spin.setSuffix(" mm")
+        self.postage_offset_y_spin = QSpinBox()
+        self.postage_offset_y_spin.setRange(-50, 50)
+        self.postage_offset_y_spin.setSuffix(" mm")
+
+        fixed_layout_grid.addWidget(QLabel("店舗一覧 文字倍率"), 0, 0)
+        fixed_layout_grid.addWidget(self.sender_list_font_scale_spin, 0, 1)
+        fixed_layout_grid.addWidget(QLabel("P-BASE フォント"), 1, 0)
+        fixed_layout_grid.addWidget(self.pbase_font_combo, 1, 1, 1, 2)
+        fixed_layout_grid.addWidget(QLabel("サイズ"), 1, 3)
+        fixed_layout_grid.addWidget(self.pbase_font_size_spin, 1, 4)
+        fixed_layout_grid.addWidget(QLabel("X"), 1, 5)
+        fixed_layout_grid.addWidget(self.pbase_offset_x_spin, 1, 6)
+        fixed_layout_grid.addWidget(QLabel("Y"), 1, 7)
+        fixed_layout_grid.addWidget(self.pbase_offset_y_spin, 1, 8)
+        fixed_layout_grid.addWidget(QLabel("QR X"), 2, 0)
+        fixed_layout_grid.addWidget(self.qr_offset_x_spin, 2, 1)
+        fixed_layout_grid.addWidget(QLabel("Y"), 2, 2)
+        fixed_layout_grid.addWidget(self.qr_offset_y_spin, 2, 3)
+        fixed_layout_grid.addWidget(QLabel("公式HP X"), 3, 0)
+        fixed_layout_grid.addWidget(self.official_hp_offset_x_spin, 3, 1)
+        fixed_layout_grid.addWidget(QLabel("Y"), 3, 2)
+        fixed_layout_grid.addWidget(self.official_hp_offset_y_spin, 3, 3)
+        fixed_layout_grid.addWidget(QLabel("バー X"), 4, 0)
+        fixed_layout_grid.addWidget(self.bar_offset_x_spin, 4, 1)
+        fixed_layout_grid.addWidget(QLabel("Y"), 4, 2)
+        fixed_layout_grid.addWidget(self.bar_offset_y_spin, 4, 3)
+        fixed_layout_grid.addWidget(QLabel("料金後納 サイズ"), 5, 0)
+        fixed_layout_grid.addWidget(self.postage_font_size_spin, 5, 1)
+        fixed_layout_grid.addWidget(QLabel("X"), 5, 2)
+        fixed_layout_grid.addWidget(self.postage_offset_x_spin, 5, 3)
+        fixed_layout_grid.addWidget(QLabel("Y"), 5, 4)
+        fixed_layout_grid.addWidget(self.postage_offset_y_spin, 5, 5)
+        fixed_layout_grid.setColumnStretch(1, 1)
+        fixed_layout_grid.setColumnStretch(4, 1)
+
+        reference_grid.addWidget(QLabel("差出人一覧"), 0, 0)
+        reference_grid.addWidget(self.sender_list_combo, 0, 1)
+        reference_grid.setColumnStretch(1, 1)
 
         reference_hint = QLabel("チェックを付けた店舗は、差出人一覧の □ を ■ で表示します。")
         reference_hint.setObjectName("softHint")
         reference_hint.setWordWrap(True)
-        reference_grid.addWidget(reference_hint, 2, 0, 1, 4)
+        reference_grid.addWidget(reference_hint, 1, 0, 1, 6)
 
-        reference_grid.addWidget(QLabel("■にする店舗"), 3, 0, 1, 4)
+        reference_grid.addWidget(QLabel("■にする店舗"), 2, 0, 1, 6)
         self.sender_store_checks: Dict[str, QCheckBox] = {}
         for index, option in enumerate(CHOU3_STORE_MARKER_OPTIONS):
             checkbox = QCheckBox(option.label)
             self.sender_store_checks[option.key] = checkbox
-            reference_grid.addWidget(checkbox, 4 + (index // 2), (index % 2) * 2, 1, 2)
+            reference_grid.addWidget(checkbox, 3 + (index // 3), (index % 3) * 2, 1, 2)
 
         button_bar, button_row = self._create_action_bar()
         self.btn_print_all = QPushButton("一括印刷")
@@ -1546,7 +2263,6 @@ class MainWindow(QMainWindow):
         button_row.addWidget(self.btn_print_review)
 
         inner.addWidget(self.chk_manual_feed)
-        inner.addWidget(self.reference_print_box)
         inner.addWidget(button_bar)
         layout.addWidget(box)
 
@@ -1554,8 +2270,25 @@ class MainWindow(QMainWindow):
         self.btn_print_review.clicked.connect(self.print_review_mode)
         self.postage_stamp_combo.currentIndexChanged.connect(self._on_fixed_print_options_changed)
         self.sender_list_combo.currentIndexChanged.connect(self._on_fixed_print_options_changed)
+        self.envelope_stamp_text1_edit.textChanged.connect(self.update_preview)
+        self.envelope_stamp_text2_edit.textChanged.connect(self.update_preview)
+        self.envelope_stamp_color_combo.currentIndexChanged.connect(self.update_preview)
         for checkbox in self.sender_store_checks.values():
             checkbox.stateChanged.connect(self.update_preview)
+        self.sender_list_font_scale_spin.valueChanged.connect(self.update_preview)
+        self.pbase_font_combo.currentFontChanged.connect(lambda _font: self.update_preview())
+        self.pbase_font_size_spin.valueChanged.connect(self.update_preview)
+        self.pbase_offset_x_spin.valueChanged.connect(self.update_preview)
+        self.pbase_offset_y_spin.valueChanged.connect(self.update_preview)
+        self.qr_offset_x_spin.valueChanged.connect(self.update_preview)
+        self.qr_offset_y_spin.valueChanged.connect(self.update_preview)
+        self.official_hp_offset_x_spin.valueChanged.connect(self.update_preview)
+        self.official_hp_offset_y_spin.valueChanged.connect(self.update_preview)
+        self.bar_offset_x_spin.valueChanged.connect(self.update_preview)
+        self.bar_offset_y_spin.valueChanged.connect(self.update_preview)
+        self.postage_font_size_spin.valueChanged.connect(self.update_preview)
+        self.postage_offset_x_spin.valueChanged.connect(self.update_preview)
+        self.postage_offset_y_spin.valueChanged.connect(self.update_preview)
 
         settings_box = QGroupBox("設定ファイル")
         settings_outer = QVBoxLayout(settings_box)
@@ -1586,8 +2319,25 @@ class MainWindow(QMainWindow):
         self.font_postal_spin.setValue(14)
         self.font_address_spin.setValue(DEFAULT_ADDRESS_FONT_PT)
         self.font_name_spin.setValue(18)
+        self.sender_list_font_scale_spin.setValue(int(round(CHOU3_SENDER_LIST_FONT_SCALE * 100)))
+        self.pbase_font_combo.setCurrentFont(QFont(get_pbase_logo_font_family()))
+        self.pbase_font_size_spin.setValue(PBASE_LOGO_DEFAULT_FONT_SIZE_PT)
+        self.pbase_offset_x_spin.setValue(4)
+        self.pbase_offset_y_spin.setValue(int(CHOU3_BRAND_BLOCK_OFFSET_Y_MM))
+        self.qr_offset_x_spin.setValue(0)
+        self.qr_offset_y_spin.setValue(int(CHOU3_BRAND_BLOCK_OFFSET_Y_MM))
+        self.official_hp_offset_x_spin.setValue(0)
+        self.official_hp_offset_y_spin.setValue(int(CHOU3_OFFICIAL_HP_OFFSET_Y_MM))
+        self.bar_offset_x_spin.setValue(4)
+        self.bar_offset_y_spin.setValue(int(CHOU3_BRAND_BLOCK_OFFSET_Y_MM))
+        self.postage_font_size_spin.setValue(CHOU3_POSTAGE_STAMP_DEFAULT_FONT_SIZE_PT)
+        self.postage_offset_x_spin.setValue(0)
+        self.postage_offset_y_spin.setValue(0)
         self.postage_stamp_combo.setCurrentIndex(0)
         self.sender_list_combo.setCurrentIndex(0)
+        self.envelope_stamp_text1_edit.clear()
+        self.envelope_stamp_text2_edit.clear()
+        self.envelope_stamp_color_combo.setCurrentIndex(0)
         for checkbox in self.sender_store_checks.values():
             checkbox.setChecked(False)
         self.on_preset_changed()
@@ -1633,9 +2383,51 @@ class MainWindow(QMainWindow):
     def _selected_sender_store_keys(self) -> List[str]:
         return [key for key, checkbox in self.sender_store_checks.items() if checkbox.isChecked()]
 
+    def _sender_list_layout_options(self) -> Chou3SenderListLayoutOptions:
+        return Chou3SenderListLayoutOptions(
+            font_scale=float(self.sender_list_font_scale_spin.value()) / 100.0,
+            offset_x_mm=CHOU3_SENDER_LIST_OFFSET_X_MM,
+            offset_y_mm=CHOU3_SENDER_LIST_OFFSET_Y_MM,
+        )
+
+    def _brand_layout_options(self) -> Chou3BrandLayoutOptions:
+        return Chou3BrandLayoutOptions(
+            logo_font_family=self.pbase_font_combo.currentFont().family(),
+            logo_font_size_pt=float(self.pbase_font_size_spin.value()),
+            logo_offset_x_mm=float(self.pbase_offset_x_spin.value()),
+            logo_offset_y_mm=float(self.pbase_offset_y_spin.value()),
+            underline_offset_x_mm=float(self.bar_offset_x_spin.value()),
+            underline_offset_y_mm=float(self.bar_offset_y_spin.value()),
+            qr_offset_x_mm=float(self.qr_offset_x_spin.value()),
+            qr_offset_y_mm=float(self.qr_offset_y_spin.value()),
+            official_hp_offset_x_mm=float(self.official_hp_offset_x_spin.value()),
+            official_hp_offset_y_mm=float(self.official_hp_offset_y_spin.value()),
+        )
+
+    def _postage_stamp_layout_options(self) -> Chou3PostageStampLayoutOptions:
+        return Chou3PostageStampLayoutOptions(
+            font_size_pt=float(self.postage_font_size_spin.value()),
+            offset_x_mm=float(self.postage_offset_x_spin.value()),
+            offset_y_mm=float(self.postage_offset_y_spin.value()),
+        )
+
+    def _envelope_stamp_texts(self) -> List[str]:
+        return sanitize_envelope_stamp_texts(
+            [
+                self.envelope_stamp_text1_edit.text(),
+                self.envelope_stamp_text2_edit.text(),
+            ]
+        )
+
+    def _envelope_stamp_color_key(self) -> str:
+        return normalize_envelope_stamp_color_key(str(self.envelope_stamp_color_combo.currentData()))
+
     def _sync_fixed_print_controls(self) -> None:
         is_long3 = "長3" in self.preset_combo.currentText()
         self.reference_print_box.setEnabled(is_long3)
+        self.fixed_layout_options_box.setEnabled(is_long3)
+        self.postage_stamp_options_box.setEnabled(is_long3)
+        self.envelope_stamp_box.setEnabled(supports_envelope_stamps(self.preset_combo.currentText()))
         sender_list_enabled = is_long3 and self._sender_list_enabled()
         for checkbox in self.sender_store_checks.values():
             checkbox.setEnabled(sender_list_enabled)
@@ -1666,6 +2458,11 @@ class MainWindow(QMainWindow):
             show_postage_stamp=self._postage_stamp_enabled(),
             show_sender_list=self._sender_list_enabled(),
             filled_sender_stores=self._selected_sender_store_keys(),
+            envelope_stamp_texts=self._envelope_stamp_texts(),
+            envelope_stamp_color_key=self._envelope_stamp_color_key(),
+            sender_list_layout=self._sender_list_layout_options(),
+            brand_layout=self._brand_layout_options(),
+            postage_stamp_layout=self._postage_stamp_layout_options(),
         )
 
         idx = self.selected_index()
@@ -1801,11 +2598,16 @@ class MainWindow(QMainWindow):
         try:
             self.table.setRowCount(len(self.recipients))
             for r, rec in enumerate(self.recipients):
-                self.table.setItem(r, 0, QTableWidgetItem(rec.postal_code))
-                self.table.setItem(r, 1, QTableWidgetItem(rec.address))
-                self.table.setItem(r, 2, QTableWidgetItem(rec.name))
+                checked_item = QTableWidgetItem()
+                checked_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                checked_item.setCheckState(Qt.Unchecked)
+                self.table.setItem(r, 0, checked_item)
+                self.table.setItem(r, 1, QTableWidgetItem(rec.postal_code))
+                self.table.setItem(r, 2, QTableWidgetItem(rec.address))
+                self.table.setItem(r, 3, QTableWidgetItem(rec.name))
 
             self.table.resizeColumnsToContents()
+            self.table.setColumnWidth(0, 52)
         finally:
             self.table.blockSignals(False)
             self._is_refreshing_table = False
@@ -1814,13 +2616,16 @@ class MainWindow(QMainWindow):
         if self._is_refreshing_table:
             return
 
+        if item.column() == 0:
+            return
+
         row = item.row()
         if row < 0 or row >= len(self.recipients):
             return
 
-        postal_item = self.table.item(row, 0)
-        address_item = self.table.item(row, 1)
-        name_item = self.table.item(row, 2)
+        postal_item = self.table.item(row, 1)
+        address_item = self.table.item(row, 2)
+        name_item = self.table.item(row, 3)
 
         postal = normalize_postal(postal_item.text()) if postal_item else ""
         address = address_item.text().strip() if address_item else ""
@@ -1834,6 +2639,35 @@ class MainWindow(QMainWindow):
                 self.table.blockSignals(False)
 
         self.recipients[row] = Recipient(postal_code=postal, address=address, name=name)
+        self.update_preview()
+
+    def delete_checked_recipients(self) -> None:
+        checked_rows = [
+            row
+            for row in range(self.table.rowCount())
+            if self.table.item(row, 0) is not None and self.table.item(row, 0).checkState() == Qt.Checked
+        ]
+        if not checked_rows:
+            QMessageBox.information(self, "情報", "削除する行にチェックを付けてください。")
+            return
+
+        result = QMessageBox.question(
+            self,
+            "チェック行を削除",
+            f"{len(checked_rows)} 件の宛先を削除します。よろしいですか？",
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        if result != QMessageBox.Yes:
+            return
+
+        checked_row_set = set(checked_rows)
+        self.recipients = [rec for index, rec in enumerate(self.recipients) if index not in checked_row_set]
+        self.refresh_table()
+        if self.recipients:
+            self.table.selectRow(min(checked_rows[0], len(self.recipients) - 1))
+        else:
+            self.table.clearSelection()
         self.update_preview()
 
     def import_dropped_text(self, text: str) -> None:
@@ -2053,10 +2887,32 @@ class MainWindow(QMainWindow):
                 set(self._selected_sender_store_keys()),
                 QColor(24, 24, 24),
                 QColor(24, 24, 24),
+                self._sender_list_layout_options(),
+                self._brand_layout_options(),
             )
 
         if show_postage_stamp:
-            draw_chou3_postage_stamp(painter, 0.0, 0.0, scale, QColor(24, 24, 24))
+            draw_chou3_postage_stamp(
+                painter,
+                0.0,
+                0.0,
+                scale,
+                QColor(24, 24, 24),
+                self._postage_stamp_layout_options(),
+            )
+
+    def _draw_envelope_stamp_overlay(self, painter: QPainter, printer: QPrinter) -> None:
+        draw_envelope_stamps(
+            painter,
+            0.0,
+            0.0,
+            printer.logicalDpiY() / 25.4,
+            self.preset_combo.currentText(),
+            float(self.paper_w_spin.value()),
+            float(self.paper_h_spin.value()),
+            self._envelope_stamp_texts(),
+            self._envelope_stamp_color_key(),
+        )
 
     def _draw_recipient(self, painter: QPainter, recipient: Recipient, printer: QPrinter) -> None:
         dpi_x = printer.logicalDpiX()
@@ -2090,6 +2946,7 @@ class MainWindow(QMainWindow):
             painter.rotate(-90)
 
         self._draw_chou3_fixed_print_overlay(painter, printer)
+        self._draw_envelope_stamp_overlay(painter, printer)
 
         painter.setPen(Qt.black)
 
@@ -2328,6 +3185,22 @@ class MainWindow(QMainWindow):
             "postage_stamp_enabled": self._postage_stamp_enabled(),
             "sender_list_enabled": self._sender_list_enabled(),
             "filled_sender_stores": self._selected_sender_store_keys(),
+            "envelope_stamp_texts": self._envelope_stamp_texts(),
+            "envelope_stamp_color": self._envelope_stamp_color_key(),
+            "sender_list_font_scale_percent": self.sender_list_font_scale_spin.value(),
+            "pbase_logo_font_family": self.pbase_font_combo.currentFont().family(),
+            "pbase_logo_font_size_pt": self.pbase_font_size_spin.value(),
+            "pbase_logo_offset_x_mm": self.pbase_offset_x_spin.value(),
+            "pbase_logo_offset_y_mm": self.pbase_offset_y_spin.value(),
+            "qr_offset_x_mm": self.qr_offset_x_spin.value(),
+            "qr_offset_y_mm": self.qr_offset_y_spin.value(),
+            "official_hp_offset_x_mm": self.official_hp_offset_x_spin.value(),
+            "official_hp_offset_y_mm": self.official_hp_offset_y_spin.value(),
+            "underline_offset_x_mm": self.bar_offset_x_spin.value(),
+            "underline_offset_y_mm": self.bar_offset_y_spin.value(),
+            "postage_stamp_font_size_pt": self.postage_font_size_spin.value(),
+            "postage_stamp_offset_x_mm": self.postage_offset_x_spin.value(),
+            "postage_stamp_offset_y_mm": self.postage_offset_y_spin.value(),
         }
 
         try:
@@ -2378,11 +3251,44 @@ class MainWindow(QMainWindow):
         self.font_postal_spin.setValue(int(data.get("font_postal", self.font_postal_spin.value())))
         self.font_address_spin.setValue(int(data.get("font_address", self.font_address_spin.value())))
         self.font_name_spin.setValue(int(data.get("font_name", self.font_name_spin.value())))
+        self.sender_list_font_scale_spin.setValue(
+            int(data.get("sender_list_font_scale_percent", self.sender_list_font_scale_spin.value()))
+        )
+        self.pbase_font_combo.setCurrentFont(QFont(str(data.get("pbase_logo_font_family", self.pbase_font_combo.currentFont().family()))))
+        self.pbase_font_size_spin.setValue(float(data.get("pbase_logo_font_size_pt", self.pbase_font_size_spin.value())))
+        self.pbase_offset_x_spin.setValue(int(data.get("pbase_logo_offset_x_mm", self.pbase_offset_x_spin.value())))
+        self.pbase_offset_y_spin.setValue(int(data.get("pbase_logo_offset_y_mm", self.pbase_offset_y_spin.value())))
+        legacy_brand_detail_offset_x = int(data.get("brand_detail_offset_x_mm", 0))
+        legacy_brand_detail_offset_y = int(data.get("brand_detail_offset_y_mm", int(CHOU3_BRAND_BLOCK_OFFSET_Y_MM)))
+        official_hp_default_offset_y = int(data.get("brand_detail_offset_y_mm", int(CHOU3_OFFICIAL_HP_OFFSET_Y_MM)))
+        self.qr_offset_x_spin.setValue(int(data.get("qr_offset_x_mm", legacy_brand_detail_offset_x)))
+        self.qr_offset_y_spin.setValue(int(data.get("qr_offset_y_mm", legacy_brand_detail_offset_y)))
+        self.official_hp_offset_x_spin.setValue(int(data.get("official_hp_offset_x_mm", legacy_brand_detail_offset_x)))
+        self.official_hp_offset_y_spin.setValue(int(data.get("official_hp_offset_y_mm", official_hp_default_offset_y)))
+        self.bar_offset_x_spin.setValue(int(data.get("underline_offset_x_mm", legacy_brand_detail_offset_x)))
+        self.bar_offset_y_spin.setValue(int(data.get("underline_offset_y_mm", legacy_brand_detail_offset_y)))
+        self.postage_font_size_spin.setValue(
+            float(data.get("postage_stamp_font_size_pt", self.postage_font_size_spin.value()))
+        )
+        self.postage_offset_x_spin.setValue(int(data.get("postage_stamp_offset_x_mm", self.postage_offset_x_spin.value())))
+        self.postage_offset_y_spin.setValue(int(data.get("postage_stamp_offset_y_mm", self.postage_offset_y_spin.value())))
 
         self.chk_manual_feed.setChecked(bool(data.get("manual_feed_confirm", self.chk_manual_feed.isChecked())))
         self.postage_stamp_combo.setCurrentIndex(0 if bool(data.get("postage_stamp_enabled", True)) else 1)
         self.sender_list_combo.setCurrentIndex(0 if bool(data.get("sender_list_enabled", True)) else 1)
+        envelope_stamp_texts = sanitize_envelope_stamp_texts(data.get("envelope_stamp_texts", []))
+        self.envelope_stamp_text1_edit.setText(envelope_stamp_texts[0] if envelope_stamp_texts else "")
+        self.envelope_stamp_text2_edit.setText(envelope_stamp_texts[1] if len(envelope_stamp_texts) > 1 else "")
+        envelope_stamp_color = normalize_envelope_stamp_color_key(
+            str(data.get("envelope_stamp_color", ENVELOPE_STAMP_DEFAULT_COLOR_KEY))
+        )
+        color_index = self.envelope_stamp_color_combo.findData(envelope_stamp_color)
+        self.envelope_stamp_color_combo.setCurrentIndex(0 if color_index < 0 else color_index)
         selected_store_keys = set(data.get("filled_sender_stores", []))
+        for legacy_key, expanded_keys in CHOU3_LEGACY_STORE_KEY_ALIASES.items():
+            if legacy_key in selected_store_keys:
+                selected_store_keys.discard(legacy_key)
+                selected_store_keys.update(expanded_keys)
         for key, checkbox in self.sender_store_checks.items():
             checkbox.setChecked(key in selected_store_keys)
         self._sync_fixed_print_controls()
@@ -2390,12 +3296,23 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    atexit.register(lambda: _append_startup_log("process exit"))
+    _append_startup_log("main: enter")
+    _append_startup_log("main: creating QApplication")
     app = QApplication(sys.argv)
+    _append_startup_log("main: QApplication created")
     app.setStyle("Fusion")
+    _append_startup_log("main: style set")
     app.setStyleSheet(build_app_stylesheet())
+    _append_startup_log("main: stylesheet set")
+    _append_startup_log("main: creating MainWindow")
     window = MainWindow()
+    _append_startup_log("main: MainWindow created")
     window.show()
-    sys.exit(app.exec())
+    _append_startup_log("main: window show called")
+    exit_code = app.exec()
+    _append_startup_log(f"main: app.exec returned exit_code={exit_code}")
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('assets/chou3_reference_overlay.png', 'assets'),
-    ],
+    datas=[('C:\\Users\\user\\Documents\\vscrepo\\mail_print_tool\\assets\\chou3_reference_overlay.png', 'assets')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
